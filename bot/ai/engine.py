@@ -63,7 +63,7 @@ WIKI_SEARCH_TIMEOUT = 20
 # ключи в os.environ). Иначе инъекция в промпт картинки может выманить их в PNG —
 # нарушение стоп-правила №1. Оставляем всё, кроме подходящего под секрет-паттерн.
 _SECRET_ENV_NAMES = frozenset({"GEMINI", "GROQ", "OR", "GHM", "DS"})
-_SECRET_ENV_HINTS = ("TOKEN", "KEY", "PASSWORD", "SECRET", "WEBHOOK", "RCON")
+_SECRET_ENV_HINTS = ("TOKEN", "KEY", "PASSWORD", "SECRET", "WEBHOOK", "RCON", "MC_BRIDGE")
 
 
 def _codex_safe_env() -> dict:

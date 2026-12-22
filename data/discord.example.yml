@@ -72,3 +72,14 @@ forum_tags:
 emojis:
   admin: 1389370820274425917
   ksb_chief: 1389370827421651096
+
+mc_bridge:
+  from_server: 1209527512091070505
+  punishments: 1209527512091070505
+  police: 1209527512091070505
+  zbt_applications: 1143564055999676416
+  nickname_sync: true
+  nickname_format: "{mc_nick} | {discord_name}"
+  roles:
+    kplus: kotikplus
+    default: player

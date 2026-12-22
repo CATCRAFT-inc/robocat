@@ -71,6 +71,35 @@ async def dbInit(db_path: Path = DB_PATH):
             CREATE INDEX IF NOT EXISTS idx_scheduled_news_due
             ON scheduled_news (publish_at, claimed_at)
         """)
+        # Привязки Minecraft ↔ Discord для моста CatCraftCore (Stage 5).
+        # Источник правды — robocat SQLite; verified-cache.json в Java лишь офлайн-кэш.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS mc_links (
+                mc_uuid      TEXT PRIMARY KEY,
+                mc_nick      TEXT NOT NULL,
+                discord_id   INTEGER UNIQUE NOT NULL,
+                discord_name TEXT,
+                status       TEXT NOT NULL DEFAULT 'approved',
+                approved_by  INTEGER,
+                linked_at    INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS zbt_applications (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                mc_uuid      TEXT NOT NULL,
+                mc_nick      TEXT NOT NULL,
+                discord_id   INTEGER NOT NULL,
+                answers_json TEXT NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'pending',
+                message_id   INTEGER,
+                channel_id   INTEGER,
+                created_at   INTEGER NOT NULL,
+                decided_by   INTEGER,
+                decided_at   INTEGER
+            )
+        """)
         # Легаси-зачистка таймеров квоты. Факты памяти (fact:%) отсюда убраны:
         # это данные юзеров, dbInit не должен их стирать (issue #6, возврат 25.07).
         await db.execute("DELETE FROM flags WHERE flag = 'ai_locked'")

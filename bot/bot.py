@@ -13,7 +13,7 @@ from disnake import DMChannel
 import os
 
 from bot import storage
-from bot.discord_config import Bots, Channels, Guilds, Users
+from bot.discord_config import Channels, Guilds, Users
 from bot.flag_system.flag_system import flags
 from bot.utils import answer_broken_interaction, create_embed, decorate_news
 from bot.storage import Messages
@@ -381,7 +381,6 @@ def _interaction_hint(args) -> str:
 async def on_message(message: disnake.Message):
     """
     Функция на добавление реакций и создания треда под каждым постом в заданных каналах
-    + пишет, если игрок ошибся при написании Робокотику, а не Робокотику SRV
     """
     if message.channel.id in Channels.news_reaction_channels:
         # Пост через вебхук — тоже новость, хотя author.bot у него True (issue #39).
@@ -394,25 +393,6 @@ async def on_message(message: disnake.Message):
         # реакции не уносит остальные и тред» лёг только сюда, а вторая копия
         # в `news_editor` продолжала их терять.
         await decorate_news(message, logger)
-    elif isinstance(message.channel, DMChannel):
-        # Подсказка для игрока, перепутавшего двух Робокотиков: код привязки
-        # с сервера — ровно 4 цифры.
-        #
-        # 🛑 Гейт на членство обязателен, и он тут единственный. Личку боту
-        # открывает ЛЮБАЯ общая гильдия — в том числе гостевая (issue #41), а
-        # ЛС проходят диспетчер как домашнее событие. Без проверки посторонний
-        # получал по исходящему сообщению Discord на каждое своё: ни барьера,
-        # ни потолка на этой ветке не было вовсе. Кэша не хватило — молчим:
-        # цена ошибки тут потерянная подсказка, а не открытый наружу канал.
-        if not re.fullmatch(r'\d{4}', message.content):
-            return
-        if not _is_home_member(message.author):
-            return
-        if _GUEST_RATE.update_rate_limit(message):
-            return  # свой, но частит — потолок общий с остальными ЛС
-        await message.channel.send(
-            f"Привет, я не тот **Робокотик**! Тебе нужен <@{Bots.robocat_srv}> =)"
-        )
 
 @bot.listen()
 async def on_member_join(inter: disnake.Member):

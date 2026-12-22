@@ -196,15 +196,8 @@ async def test_no_on_message_listener_answers_a_stranger_in_dm():
     assert not leaked, f"личка постороннего получила ответ: {leaked}"
 
 
-async def test_dm_digit_hint_is_closed_to_strangers(monkeypatch):
-    """🛑 Дыра в барьере, найденная Codex: ветка вообще не проходила ни гейта.
-
-    Подсказка «я не тот Робокотик» отвечает на любые четыре цифры в ЛС. Личку
-    боту открывает ЛЮБАЯ общая гильдия — в том числе гостевая, — а ЛС проходят
-    диспетчер как домашнее событие. То есть посторонний получал по исходящему
-    сообщению Discord на каждое своё, мимо `GUEST_COGS` и мимо потолка: ни одна
-    из двух заявленных границ этой ветки не касалась.
-    """
+async def test_legacy_dm_digit_redirect_removed_from_main_bot(monkeypatch):
+    """Старый редирект на robocat_srv удалён — онбординг переехал в McBridgeCog."""
     import bot.bot as bot_module
 
     monkeypatch.setattr(bot_module.asyncio, "sleep", AsyncMock())
@@ -215,7 +208,7 @@ async def test_dm_digit_hint_is_closed_to_strangers(monkeypatch):
     message.author.id = 424242424242424242
 
     home = MagicMock()
-    home.get_member.return_value = None  # автор не с Кошкокрафта
+    home.get_member.return_value = MagicMock()
     monkeypatch.setattr(bot_module.bot, "get_guild", MagicMock(return_value=home))
 
     await bot_module.on_message(message)
@@ -223,63 +216,65 @@ async def test_dm_digit_hint_is_closed_to_strangers(monkeypatch):
     message.channel.send.assert_not_awaited()
 
 
-async def test_dm_digit_hint_still_helps_a_catcraft_player(monkeypatch):
-    """Гейт не должен убить саму подсказку — ради неё ветка и живёт."""
-    import bot.bot as bot_module
+async def test_mc_bridge_dm_code_stays_silent_when_bridge_disabled(monkeypatch):
+    from bot.handlers.mc_bridge import McBridgeCog
 
-    monkeypatch.setattr(bot_module.asyncio, "sleep", AsyncMock())
+    bot = MagicMock()
+    bridge = MagicMock(enabled=False)
+    cog = McBridgeCog(bot, bridge=bridge)
     message = _dm("1234")
     message.channel = MagicMock(spec=disnake.DMChannel)
-    message.channel.id = 555000111222333445
     message.channel.send = AsyncMock()
     message.author.id = 434343434343434343
 
+    await cog.on_dm_code(message)
+
+    message.channel.send.assert_not_awaited()
+
+
+async def test_mc_bridge_dm_code_asks_stranger_to_join_guild(monkeypatch, tmp_path):
+    from bot.handlers.mc_bridge import McBridgeCog
+
+    bot = MagicMock()
     home = MagicMock()
-    home.get_member.return_value = MagicMock()  # свой
-    monkeypatch.setattr(bot_module.bot, "get_guild", MagicMock(return_value=home))
+    home.get_member.return_value = None
+    bot.get_guild.return_value = home
 
-    await bot_module.on_message(message)
+    bridge = MagicMock(enabled=True)
+    bridge.claim_code = AsyncMock()
+    cog = McBridgeCog(bot, bridge=bridge, db_path=tmp_path / "db.sqlite")
 
+    message = _dm("1234")
+    message.channel = MagicMock(spec=disnake.DMChannel)
+    message.channel.send = AsyncMock()
+    message.author.id = 444444444444444444
+
+    await cog.on_dm_code(message)
+
+    bridge.claim_code.assert_not_awaited()
     message.channel.send.assert_awaited_once()
+    sent_text = message.channel.send.await_args.args[0]
+    assert "discord.gg" in sent_text
 
 
-async def test_dm_digit_hint_is_capped_even_for_our_own_player(monkeypatch):
-    """Свой — не значит безлимитный: ветка делит общий гостевой потолок."""
-    import bot.bot as bot_module
+async def test_mc_bridge_dm_code_is_rate_limited(monkeypatch, tmp_path):
+    from bot.handlers.mc_bridge import McBridgeCog
 
-    monkeypatch.setattr(bot_module.asyncio, "sleep", AsyncMock())
-    home = MagicMock()
-    home.get_member.return_value = MagicMock()
-    monkeypatch.setattr(bot_module.bot, "get_guild", MagicMock(return_value=home))
+    bot = MagicMock()
+    bot.get_guild.return_value = None
+    bridge = MagicMock(enabled=True)
+    bridge.claim_code = AsyncMock()
+    cog = McBridgeCog(bot, bridge=bridge, db_path=tmp_path / "db.sqlite")
 
     sent = 0
     for _ in range(12):
         message = _dm("1234")
         message.channel = MagicMock(spec=disnake.DMChannel)
-        message.channel.id = 555000111222333446
         message.channel.send = AsyncMock()
-        message.author.id = 444444444444444444  # один и тот же человек
-        await bot_module.on_message(message)
+        message.author.id = 454545454545454545
+        await cog.on_dm_code(message)
         sent += message.channel.send.await_count
 
     assert sent == 5, f"потолок не сработал: ушло {sent} сообщений из 12"
-
-
-async def test_dm_digit_hint_stays_silent_when_the_guild_is_not_cached(monkeypatch):
-    """Кэш не доехал → молчим. Цена ошибки — потерянная подсказка, не открытый канал."""
-    import bot.bot as bot_module
-
-    monkeypatch.setattr(bot_module.asyncio, "sleep", AsyncMock())
-    message = _dm("1234")
-    message.channel = MagicMock(spec=disnake.DMChannel)
-    message.channel.id = 555000111222333447
-    message.channel.send = AsyncMock()
-    message.author.id = 454545454545454545
-
-    monkeypatch.setattr(bot_module.bot, "get_guild", MagicMock(return_value=None))
-
-    await bot_module.on_message(message)
-
-    message.channel.send.assert_not_awaited()
 
 

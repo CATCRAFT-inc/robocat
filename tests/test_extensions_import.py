@@ -19,7 +19,6 @@ import bot.bot  # noqa: F401 — bot.bot первым, против циклич
 # Коги, выключенные сознательно. Код и тесты остаются, но в main.py они
 # закомментированы: сервер закрыт, live-функции не должны загружаться.
 DISABLED_EXTENSIONS = {
-    "handlers.rcon",
     "handlers.get_a_job",
 }
 

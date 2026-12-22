@@ -9,6 +9,7 @@ import time
 import disnake
 from disnake.ext import commands
 
+from bot.bridge_client import BridgeError
 from bot.discord_config import Roles, has_config_roles
 
 logger = logging.getLogger("robocat.rcon")
@@ -166,16 +167,19 @@ class RCONHandler(commands.Cog):
         self.port = int(os.getenv("RCON_PORT", "25575"))
         self.password = os.getenv("RCON_PASSWORD", "")
 
-    @commands.slash_command(name="rcon", description="Выполнить RCON команду на сервере Minecraft")
+    @commands.slash_command(name="rcon", description="Выполнить консольную команду на сервере Minecraft")
     @has_config_roles("admin", "st_admin")
     async def rconCommand(
         self,
         inter: disnake.ApplicationCommandInteraction,
         command: str = commands.Param(description="Команда для сервера, например: say Hello"),
     ):
-        if not self.host or not self.password:
+        bridge = getattr(self.bot, "mc_bridge", None)
+        use_bridge = bridge is not None and getattr(bridge, "enabled", False)
+
+        if not use_bridge and (not self.host or not self.password):
             await inter.send(
-                "❌ RCON не настроен — укажи `RCON_HOST` и `RCON_PASSWORD` в `.env`",
+                "❌ Мост MC_BRIDGE не настроен — укажи `MC_BRIDGE_URL` и `MC_BRIDGE_SECRET` в `.env`",
                 ephemeral=True,
             )
             return
@@ -183,18 +187,30 @@ class RCONHandler(commands.Cog):
         await inter.response.defer(ephemeral=True)
 
         try:
-            response = await rcon_exec(self.host, self.port, self.password, command)
+            if use_bridge:
+                result = await bridge.exec_command(
+                    command,
+                    inter.author.id,
+                    getattr(inter.author, "display_name", str(inter.author)),
+                )
+                response = str(result.get("output") or "")
+            else:
+                response = await rcon_exec(self.host, self.port, self.password, command)
+        except BridgeError as e:
+            logger.error("MC bridge /rcon ошибка: %s", e)
+            await inter.edit_original_response(f"❌ Ошибка моста: `{e.message}`")
+            return
         except PermissionError as e:
             logger.error("RCON: аутентификация не прошла — неверный пароль")
             await inter.edit_original_response(f"❌ {e}")
             return
         except asyncio.TimeoutError:
-            logger.warning("RCON: таймаут подключения к серверу")
+            logger.warning("RCON/bridge: таймаут подключения к серверу")
             await inter.edit_original_response("❌ Таймаут подключения к серверу")
             return
         except OSError as e:
             # str(e) может содержать адрес из .env — логируем только тип ошибки
-            logger.error("RCON: не удалось подключиться (%s)", type(e).__name__)
+            logger.error("RCON/bridge: не удалось подключиться (%s)", type(e).__name__)
             await inter.edit_original_response(f"❌ Не удалось подключиться: `{e}`")
             return
         except Exception as e:

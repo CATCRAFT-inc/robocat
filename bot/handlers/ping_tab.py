@@ -24,6 +24,7 @@ from disnake.ext import commands
 from PIL import Image, ImageDraw, ImageFont
 
 from bot.assets import DATA_DIR, DEFAULT_FONT_PATH
+from bot.bridge_client import BridgeError
 from bot.discord_config import Guilds
 from bot.handlers.rcon import rcon_exec_many
 from bot.server_status import CLOSED_REPLY, SERVER_CLOSED
@@ -777,6 +778,44 @@ class PingTab(commands.Cog):
         total = max(count or 0, len(names))
         return names, total, parse_tps(raw_tps)
 
+    def _get_bridge(self):
+        bridge = getattr(self.bot, "mc_bridge", None)
+        if bridge is not None and getattr(bridge, "enabled", False):
+            return bridge
+        return None
+
+    async def _collect_via_bridge(
+        self, bridge, budget: float | None = None
+    ) -> tuple[list[str], int | None, float | None]:
+        """Сбор статуса сервера через HTTP API моста CatCraftCore (без RCON)."""
+        data = await asyncio.wait_for(
+            bridge.get_status(),
+            timeout=RCON_TOTAL_BUDGET if budget is None else budget,
+        )
+        if data.get("online") is False:
+            raise OSError("MC bridge reports server offline")
+        raw_players = data.get("players") or []
+        names = sorted(
+            {name for name in raw_players if isinstance(name, str) and name},
+            key=str.casefold,
+        )
+        raw_count = data.get("online_count")
+        total = int(raw_count) if raw_count is not None else len(names)
+        raw_tps = data.get("tps")
+        tps: float | None = None
+        if isinstance(raw_tps, (list, tuple)) and raw_tps:
+            try:
+                candidate = float(raw_tps[0])
+                if 0 <= candidate <= TPS_MAX:
+                    tps = candidate
+            except (TypeError, ValueError):
+                tps = None
+        elif isinstance(raw_tps, (int, float)):
+            candidate = float(raw_tps)
+            if 0 <= candidate <= TPS_MAX:
+                tps = candidate
+        return names, total, tps
+
     async def _collect_with_retries(self, ctx: commands.Context, status: list):
         """Собирает данные, переживая моргание сети. Отчитывается в тот же чат.
 
@@ -786,6 +825,7 @@ class PingTab(commands.Cog):
         в канале навсегда рядом с «Что-то сломалось».
         """
         deadline = time.monotonic() + RCON_RETRY_BUDGET
+        bridge = self._get_bridge()
         # Неполный сбор придерживаем: если повтор не поможет, отдадим его —
         # четырнадцать ников лучше, чем отказ.
         incomplete = None
@@ -795,15 +835,21 @@ class PingTab(commands.Cog):
                 logger.warning("Пинг: бюджет на попытки исчерпан, сдаюсь")
                 break
             try:
-                collected = await self._collect(min(RCON_TOTAL_BUDGET, left))
+                if bridge is not None:
+                    collected = await self._collect_via_bridge(
+                        bridge, min(RCON_TOTAL_BUDGET, left)
+                    )
+                else:
+                    collected = await self._collect(min(RCON_TOTAL_BUDGET, left))
             except PermissionError:
                 logger.error("Пинг: RCON не пустил — неверный пароль")
                 break
-            except RCON_FAILURES as error:
+            except (*RCON_FAILURES, BridgeError) as error:
                 # В тексте ошибки бывает адрес сервера из окружения — в лог
                 # уходит только тип, наружу не уходит ничего.
                 logger.warning(
-                    "Пинг: RCON недоступен, попытка %s из %s (%s)",
+                    "Пинг: %s недоступен, попытка %s из %s (%s)",
+                    "MC bridge" if bridge is not None else "RCON",
                     attempt, RCON_ATTEMPTS, type(error).__name__,
                 )
                 if attempt == RCON_ATTEMPTS:
@@ -813,7 +859,7 @@ class PingTab(commands.Cog):
                 continue
 
             names, total, _ = collected
-            if _is_incomplete(names, total) and incomplete is None and attempt < RCON_ATTEMPTS:
+            if bridge is None and _is_incomplete(names, total) and incomplete is None and attempt < RCON_ATTEMPTS:
                 # Счётчик говорит про сорок игроков, а имён меньше половины —
                 # это сбой сбора, а не картина мира. Молча пробуем ещё раз:
                 # человеку про кухню бота знать незачем.
@@ -887,12 +933,13 @@ class PingTab(commands.Cog):
     @commands.command(name="пинг", description="Сервер закрыт", aliases=["ping", "gbyu", "зштп", "пигн", "пниг", "пин", "пинн"])
     @commands.cooldown(SPAM_CALLS, SPAM_WINDOW, commands.BucketType.channel)
     async def pingPlayers(self, ctx: commands.Context, *, mode: str = ""):
-        # Сервер закрыт: старый RCON-код оставлен ниже, но выключен.
-        if SERVER_CLOSED:
+        bridge = self._get_bridge()
+        # Сервер закрыт: если мост не подключён и флаг SERVER_CLOSED активен — `:(`.
+        if bridge is None and SERVER_CLOSED:
             await ctx.reply(CLOSED_REPLY)
             return
 
-        if not self.host or not self.password:
+        if bridge is None and (not self.host or not self.password):
             await ctx.reply(components=create_container(
                 "## Пинг не настроен", "Нет `RCON_HOST` или `RCON_PASSWORD` в окружении бота."
             ))

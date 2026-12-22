@@ -11,7 +11,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import Any, Mapping
 
 import yaml
 from disnake.ext import commands
@@ -21,6 +21,10 @@ logger = logging.getLogger("robocat.discord_config")
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_PATH = ROOT / "data" / "discord.example.yml"
 LOCAL_PATH = ROOT / "data" / "discord.local.yml"
+
+# Опциональные секции: могут отсутствовать в старом `discord.local.yml`,
+# и тогда безопасно добираются из `discord.example.yml` даже при строгом reload.
+_OPTIONAL_SECTIONS = frozenset({"mc_bridge"})
 
 _DERIVED = {
     # Второй потребитель — ВК-гейт; расширение набора включит и перепост в ВК.
@@ -42,7 +46,7 @@ class ConfigError(RuntimeError):
 
 @dataclass(frozen=True)
 class DiscordSnapshot:
-    sections: Mapping[str, Mapping[str, int]]
+    sections: Mapping[str, Mapping[str, Any]]
     source: Path
 
 
@@ -71,25 +75,68 @@ _EXAMPLE = _read_yaml(EXAMPLE_PATH)
 _CANONICAL_MAIN_GUILD_ID = _EXAMPLE["guilds"]["main"]
 
 
+def _validate_discord_id(path: Path, section: str, name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{path}: {section}.{name} должен быть целым Discord ID")
+    if not 10**16 <= value < 10**20:
+        raise ConfigError(f"{path}: {section}.{name} не похож на Discord ID")
+    return value
+
+
+def _validate_mc_bridge(path: Path, values: dict[str, Any]) -> Mapping[str, Any]:
+    validated: dict[str, Any] = {}
+    for name, value in values.items():
+        if name == "nickname_sync":
+            if not isinstance(value, bool):
+                raise ConfigError(f"{path}: mc_bridge.{name} должен быть bool")
+            validated[name] = value
+        elif name == "nickname_format":
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(f"{path}: mc_bridge.{name} должен быть непустой строкой")
+            validated[name] = value
+        elif name == "roles":
+            if not isinstance(value, dict):
+                raise ConfigError(f"{path}: mc_bridge.roles должен быть объектом")
+            roles_map: dict[str, str] = {}
+            for group_name, role_key in value.items():
+                if not isinstance(group_name, str) or not group_name.strip():
+                    raise ConfigError(f"{path}: mc_bridge.roles содержит пустое имя группы")
+                if not isinstance(role_key, str) or role_key not in _SCHEMA["roles"]:
+                    raise ConfigError(
+                        f"{path}: mc_bridge.roles.{group_name} ссылается на неизвестную роль {role_key!r}"
+                    )
+                roles_map[group_name] = role_key
+            validated[name] = MappingProxyType(roles_map)
+        else:
+            validated[name] = _validate_discord_id(path, "mc_bridge", name, value)
+    return MappingProxyType(validated)
+
+
 def _validate(path: Path, *, backfill: bool = False) -> DiscordSnapshot:
     """Проверить конфиг. При `backfill=True` (путь СТАРТА) недостающие секции/ключи
     добираются из example.yml с предупреждением — новый ключ в схеме не должен
     ронять прод, где локальный конфиг ещё не обновлён. `reload_config` строг
-    (`backfill=False`): оператору, применяющему кандидат, ошибку надо показать."""
+    (`backfill=False`): оператору, применяющему кандидат, ошибку надо показать.
+
+    Опциональные секции из `_OPTIONAL_SECTIONS` (например, `mc_bridge`)
+    дополняются дефолтами из example.yml всегда, чтобы не ломать существующие
+    `discord.local.yml`.
+    """
     data = _read_yaml(path)
     actual_sections = frozenset(data)
     expected_sections = frozenset(_SCHEMA)
     unknown_sections = sorted(actual_sections - expected_sections)
     if unknown_sections:
         raise ConfigError(f"{path}: неизвестные секции {unknown_sections}")
-    missing_sections = sorted(expected_sections - actual_sections)
+    missing_sections = sorted(expected_sections - actual_sections - _OPTIONAL_SECTIONS)
     if missing_sections and not backfill:
         raise ConfigError(f"{path}: отсутствуют секции {missing_sections}")
 
-    frozen: dict[str, Mapping[str, int]] = {}
+    frozen: dict[str, Mapping[str, Any]] = {}
     for section, expected_keys in _SCHEMA.items():
+        is_optional = section in _OPTIONAL_SECTIONS
         values = data.get(section)
-        if values is None and backfill:
+        if values is None and (backfill or is_optional):
             values = {}
         if not isinstance(values, dict):
             raise ConfigError(f"{path}: секция {section!r} должна быть объектом")
@@ -98,7 +145,7 @@ def _validate(path: Path, *, backfill: bool = False) -> DiscordSnapshot:
         if unknown:
             raise ConfigError(f"{path}: секция {section!r}: неизвестные ключи {unknown}")
         missing = sorted(expected_keys - actual_keys)
-        if missing and not backfill:
+        if missing and not (backfill or is_optional):
             raise ConfigError(f"{path}: секция {section!r}: отсутствуют ключи {missing}")
         if missing:
             values = dict(values)
@@ -108,13 +155,12 @@ def _validate(path: Path, *, backfill: bool = False) -> DiscordSnapshot:
                 "%s: секция %r — ключи %s взяты из example.yml (локальный конфиг устарел)",
                 path, section, missing,
             )
+        if section == "mc_bridge":
+            frozen[section] = _validate_mc_bridge(path, values)
+            continue
         validated: dict[str, int] = {}
         for name, value in values.items():
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ConfigError(f"{path}: {section}.{name} должен быть целым Discord ID")
-            if not 10**16 <= value < 10**20:
-                raise ConfigError(f"{path}: {section}.{name} не похож на Discord ID")
-            validated[name] = value
+            validated[name] = _validate_discord_id(path, section, name, value)
         frozen[section] = MappingProxyType(validated)
     if frozen["guilds"]["main"] != _CANONICAL_MAIN_GUILD_ID:
         raise ConfigError(
@@ -177,6 +223,7 @@ Users = _Namespace("users")
 Bots = _Namespace("bots")
 ForumTags = _Namespace("forum_tags")
 Emojis = _Namespace("emojis")
+McBridge = _Namespace("mc_bridge")
 
 
 def has_config_roles(*role_names: str):

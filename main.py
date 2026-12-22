@@ -57,9 +57,9 @@ def load_extension():
         "handlers.search_player",
         "handlers.catcraft_fm",
         "handlers.idiot_check",
-        # Сервер закрыт: коги оставлены в репозитории, но не загружаются.
-        # "handlers.rcon",        # RCON команды
-        "handlers.ping_tab",      # !пинг — отвечает ":("
+        "handlers.mc_bridge",     # мост CatCraftCore ↔ robocat (Stage 5)
+        "handlers.rcon",          # /rcon через mc_bridge (fallback на legacy RCON)
+        "handlers.ping_tab",      # !пинг (mc_bridge или ":(" при SERVER_CLOSED)
         "handlers.honeypot",      # Ловушка для ботов
         "handlers.metrics",       # агрегированные продуктовые события + /metrics
         "handlers.private_voice",  # «Создать приват» — join-to-create голосовые
