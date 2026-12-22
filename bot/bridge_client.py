@@ -32,6 +32,8 @@ HEARTBEAT_INTERVAL = 20.0
 RECONNECT_MIN_DELAY = 2.0
 RECONNECT_MAX_DELAY = 30.0
 EVENT_DEDUP_LIMIT = 500
+AUTH_DISPATCH_CONCURRENCY = 8
+EVENT_DISPATCH_CONCURRENCY = 16
 
 
 class BridgeError(RuntimeError):
@@ -109,13 +111,7 @@ def _http_to_ws_url(base_url: str, path: str = WS_EVENTS_PATH) -> str:
 
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
-StateProvider = Callable[
-    [],
-    Awaitable[
-        tuple[list[str], dict[str, str]]
-        | tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]
-    ],
-]
+StateProvider = Callable[[], Awaitable[tuple[list[str], dict[str, str]]]]
 
 
 class BridgeClient:
@@ -150,6 +146,11 @@ class BridgeClient:
         self._connected = False
         self._seen_ids: set[str] = set()
         self._seen_order: deque[str] = deque()
+        # Раздельные очереди/семафоры: медленный Discord API в chat/informator
+        # не имеет права задерживать критичные auth-события.
+        self._auth_sem = asyncio.Semaphore(AUTH_DISPATCH_CONCURRENCY)
+        self._event_sem = asyncio.Semaphore(EVENT_DISPATCH_CONCURRENCY)
+        self._dispatch_tasks: set[asyncio.Task] = set()
 
     @classmethod
     def from_env(
@@ -284,27 +285,22 @@ class BridgeClient:
         self,
         approved_uuids: list[str],
         links: dict[str, str],
-        auth_profiles: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         normalized_links = {str(k): str(v) for k, v in links.items()}
-        payload: dict[str, Any] = {
-            "approved_uuids": list(approved_uuids),
-            "links": normalized_links,
-        }
-        if auth_profiles is not None:
-            payload["auth_profiles"] = auth_profiles
         return await self._request(
             "POST",
             "/api/v1/auth/sync-state",
-            payload,
+            {
+                "approved_uuids": list(approved_uuids),
+                "links": normalized_links,
+            },
         )
 
     async def confirm_login(
         self,
         mc_uuid: str,
         challenge_id: str,
-        ip: str,
-        trusted_ip_until: int,
+        connection_id: str,
     ) -> dict[str, Any]:
         return await self._request(
             "POST",
@@ -312,8 +308,7 @@ class BridgeClient:
             {
                 "mc_uuid": mc_uuid,
                 "challenge_id": challenge_id,
-                "ip": ip,
-                "trusted_ip_until": int(trusted_ip_until),
+                "connection_id": connection_id,
             },
         )
 
@@ -321,6 +316,7 @@ class BridgeClient:
         self,
         mc_uuid: str,
         challenge_id: str,
+        connection_id: str,
         reason: str = "Вход отклонён владельцем аккаунта в Discord",
     ) -> dict[str, Any]:
         return await self._request(
@@ -329,49 +325,8 @@ class BridgeClient:
             {
                 "mc_uuid": mc_uuid,
                 "challenge_id": challenge_id,
+                "connection_id": connection_id,
                 "reason": reason,
-            },
-        )
-
-    async def set_profile(
-        self,
-        mc_uuid: str,
-        *,
-        is_premium: bool,
-        has_password: bool,
-        trusted_ip: str | None = None,
-        trusted_ip_until: int = 0,
-    ) -> dict[str, Any]:
-        return await self._request(
-            "POST",
-            "/api/v1/auth/set-profile",
-            {
-                "mc_uuid": mc_uuid,
-                "is_premium": bool(is_premium),
-                "has_password": bool(has_password),
-                "trusted_ip": trusted_ip,
-                "trusted_ip_until": int(trusted_ip_until or 0),
-            },
-        )
-
-    async def send_password_result(
-        self,
-        request_id: str,
-        mc_uuid: str,
-        *,
-        ok: bool,
-        error: str | None = None,
-        trusted_ip_until: int = 0,
-    ) -> dict[str, Any]:
-        return await self._request(
-            "POST",
-            "/api/v1/auth/password-result",
-            {
-                "request_id": request_id,
-                "mc_uuid": mc_uuid,
-                "ok": bool(ok),
-                "error": error,
-                "trusted_ip_until": int(trusted_ip_until or 0),
             },
         )
 
@@ -438,16 +393,31 @@ class BridgeClient:
         if self.state_provider is None:
             return
         try:
-            state = await self.state_provider()
-            if len(state) == 3:
-                approved_uuids, links, auth_profiles = state
-                await self.sync_state(approved_uuids, links, auth_profiles)
-            else:
-                approved_uuids, links = state
-                await self.sync_state(approved_uuids, links)
+            approved_uuids, links = await self.state_provider()
+            await self.sync_state(approved_uuids, links)
             logger.info("MC bridge: sync-state выполнен (%d одобренных)", len(approved_uuids))
         except Exception:
             logger.warning("MC bridge: не удалось выполнить sync-state при подключении", exc_info=True)
+
+    async def _run_event_task(self, sem: asyncio.Semaphore, event: dict[str, Any]) -> None:
+        ev_type = event.get("type")
+        async with sem:
+            try:
+                assert self.event_handler is not None
+                await self.event_handler(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("MC bridge: ошибка обработки события %r", ev_type)
+
+    def _schedule_event(self, event: dict[str, Any]) -> None:
+        if self.event_handler is None:
+            return
+        ev_type = str(event.get("type") or "")
+        sem = self._auth_sem if ev_type.startswith("auth.") else self._event_sem
+        task = asyncio.create_task(self._run_event_task(sem, event))
+        self._dispatch_tasks.add(task)
+        task.add_done_callback(self._dispatch_tasks.discard)
 
     async def _ws_once(self) -> None:
         session = await self._get_session()
@@ -475,11 +445,7 @@ class BridgeClient:
                             continue
                         if self._remember_event_id(event.get("id")):
                             continue
-                        if self.event_handler is not None:
-                            try:
-                                await self.event_handler(event)
-                            except Exception:
-                                logger.exception("MC bridge: ошибка обработки события %r", ev_type)
+                        self._schedule_event(event)
                     elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
                         break
             finally:
@@ -529,6 +495,12 @@ class BridgeClient:
             self._ws_task.cancel()
             await asyncio.gather(self._ws_task, return_exceptions=True)
             self._ws_task = None
+        if self._dispatch_tasks:
+            pending = list(self._dispatch_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._dispatch_tasks.clear()
         if self._session is not None and not self._external_session and not self._session.closed:
             await self._session.close()
             self._session = None
