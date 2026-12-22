@@ -135,11 +135,51 @@ async def test_db_init_creates_mc_bridge_tables_idempotently(tmp_path):
     assert mc_cols == {
         "mc_uuid", "mc_nick", "discord_id", "discord_name",
         "status", "approved_by", "linked_at", "updated_at",
+        "is_premium", "password_hash", "trusted_ip", "trusted_ip_until",
     }
     assert zbt_cols == {
         "id", "mc_uuid", "mc_nick", "discord_id", "answers_json",
         "status", "message_id", "channel_id", "created_at", "decided_by", "decided_at",
     }
+
+
+async def test_db_init_migrates_legacy_mc_links_idempotently(tmp_path):
+    db_path = tmp_path / "legacy_robocat.sqlite"
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            CREATE TABLE mc_links (
+                mc_uuid      TEXT PRIMARY KEY,
+                mc_nick      TEXT NOT NULL,
+                discord_id   INTEGER UNIQUE NOT NULL,
+                discord_name TEXT,
+                status       TEXT NOT NULL DEFAULT 'approved',
+                approved_by  INTEGER,
+                linked_at    INTEGER NOT NULL,
+                updated_at   INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO mc_links (
+                mc_uuid, mc_nick, discord_id, discord_name,
+                status, approved_by, linked_at, updated_at
+            ) VALUES ('u-old', 'OldCat', 4242, 'oldcat', 'approved', NULL, 100, 100)
+            """
+        )
+        await db.commit()
+
+    await dbInit(db_path)
+    await dbInit(db_path)
+
+    row = await get_link_by_uuid(db_path, "u-old")
+    assert row is not None
+    assert row["mc_nick"] == "OldCat"
+    assert row["is_premium"] == 0
+    assert row["password_hash"] is None
+    assert row["trusted_ip"] is None
+    assert row["trusted_ip_until"] == 0
 
 
 # ───────────────────────── BridgeClient HTTP + WS ─────────────────────────
@@ -576,3 +616,311 @@ async def test_rcon_slash_uses_mc_bridge():
     container = inter.edit_original_response.await_args.kwargs["components"]
     rendered = " ".join(getattr(child, "content", "") for child in container.children)
     assert "TPS: 20.0" in rendered
+
+
+# ───────────────────────── Stage 5.5 Auth & Onboarding ─────────────────────────
+
+
+def test_scrypt_password_hashing_and_verification():
+    from bot.auth_passwords import hash_password, verify_password
+
+    h1 = hash_password("meow-secret-123")
+    h2 = hash_password("meow-secret-123")
+    assert h1.startswith("scrypt$16384$8$1$")
+    assert h1 != h2  # уникальная случайная соль на каждый вызов
+    assert verify_password("meow-secret-123", h1) is True
+    assert verify_password("meow-secret-123", h2) is True
+    assert verify_password("wrong-password", h1) is False
+    assert verify_password("", h1) is False
+    assert verify_password("meow-secret-123", None) is False
+    assert verify_password("meow-secret-123", "not-a-valid-hash") is False
+    assert verify_password("meow-secret-123", "scrypt$16384$8$1$zz$zz") is False
+    assert verify_password("meow-secret-123", "bcrypt$12$8$1$aa$bb") is False
+    with pytest.raises(ValueError):
+        hash_password("")
+
+
+async def test_auth_login_challenge_confirm_and_deny(tmp_path):
+    db_path = tmp_path / "db.sqlite"
+    await dbInit(db_path)
+    await upsert_link(
+        db_path,
+        mc_uuid="uuid-auth-1",
+        mc_nick="AuthCat",
+        discord_id=7001,
+        discord_name="authcat",
+        status="approved",
+    )
+
+    dm_user = MagicMock()
+    dm_user.send = AsyncMock()
+    bot = MagicMock()
+    bot.get_user.return_value = dm_user
+
+    bridge = MagicMock(enabled=True)
+    bridge.confirm_login = AsyncMock(return_value={"ok": True, "unlocked": True})
+    bridge.deny_login = AsyncMock(return_value={"ok": True, "kicked": True})
+    cog = McBridgeCog(bot, bridge=bridge, db_path=db_path)
+
+    # 1. Входящий challenge шлёт ЛС владельцу с двумя кнопками
+    await cog.handle_event({
+        "type": "auth.login_challenge",
+        "payload": {
+            "challenge_id": "ch-confirm-1",
+            "mc_uuid": "uuid-auth-1",
+            "mc_nick": "AuthCat",
+            "ip": "203.0.113.10",
+            "has_password": True,
+        },
+    })
+    dm_user.send.assert_awaited_once()
+    sent_embed = dm_user.send.await_args.kwargs["embed"]
+    sent_row = dm_user.send.await_args.kwargs["components"][0]
+    assert sent_embed.title == "🔐 Вход на Кошкокрафт"
+    button_ids = [b.custom_id for b in sent_row.children]
+    assert button_ids == ["mc_auth_confirm:ch-confirm-1", "mc_auth_deny:ch-confirm-1"]
+
+    # 2. Чужой пользователь НЕ может подтвердить вход (challenge остаётся живым)
+    intruder_inter = MagicMock()
+    intruder_inter.author = SimpleNamespace(id=9999)
+    intruder_inter.component.custom_id = "mc_auth_confirm:ch-confirm-1"
+    intruder_inter.response.send_message = AsyncMock()
+    await cog.on_mc_bridge_button(intruder_inter)
+    intruder_inter.response.send_message.assert_awaited_once()
+    bridge.confirm_login.assert_not_awaited()
+
+    # 3. Владелец жмёт «✅ Это я» → trusted_ip (+14д) + confirm_login + edit_message
+    owner_inter = MagicMock()
+    owner_inter.author = SimpleNamespace(id=7001)
+    owner_inter.component.custom_id = "mc_auth_confirm:ch-confirm-1"
+    owner_inter.message = MagicMock(embeds=[sent_embed])
+    owner_inter.response.edit_message = AsyncMock()
+    owner_inter.response.send_message = AsyncMock()
+    before = int(time.time())
+    await cog.on_mc_bridge_button(owner_inter)
+
+    bridge.confirm_login.assert_awaited_once()
+    args = bridge.confirm_login.await_args.args
+    assert args[0] == "uuid-auth-1"
+    assert args[1] == "ch-confirm-1"
+    assert args[2] == "203.0.113.10"
+    assert args[3] >= before + 14 * 86400 - 5
+    link = await get_link_by_uuid(db_path, "uuid-auth-1")
+    assert link["trusted_ip"] == "203.0.113.10"
+    assert link["trusted_ip_until"] == args[3]
+    edited_embed = owner_inter.response.edit_message.await_args.kwargs["embed"]
+    assert "Подтверждён" in edited_embed.title or "подтверждён" in edited_embed.title
+
+    # 4. Второй challenge → владелец жмёт «🚫 Это не я — кик» → deny_login
+    await cog.handle_event({
+        "type": "auth.login_challenge",
+        "payload": {
+            "challenge_id": "ch-deny-2",
+            "mc_uuid": "uuid-auth-1",
+            "mc_nick": "AuthCat",
+            "ip": "198.51.100.77",
+        },
+    })
+    deny_inter = MagicMock()
+    deny_inter.author = SimpleNamespace(id=7001)
+    deny_inter.component.custom_id = "mc_auth_deny:ch-deny-2"
+    deny_inter.message = MagicMock(embeds=[sent_embed])
+    deny_inter.response.edit_message = AsyncMock()
+    deny_inter.response.send_message = AsyncMock()
+    await cog.on_mc_bridge_button(deny_inter)
+
+    bridge.deny_login.assert_awaited_once()
+    deny_args = bridge.deny_login.await_args.args
+    assert deny_args[0] == "uuid-auth-1"
+    assert deny_args[1] == "ch-deny-2"
+    denied_embed = deny_inter.response.edit_message.await_args.kwargs["embed"]
+    assert "отклонён" in denied_embed.title
+
+
+async def test_auth_password_premium_and_sync_state(tmp_path):
+    from bot.handlers.mc_bridge import get_approved_sync_state
+
+    db_path = tmp_path / "db.sqlite"
+    await dbInit(db_path)
+    await upsert_link(
+        db_path,
+        mc_uuid="uuid-pw-1",
+        mc_nick="PassCat",
+        discord_id=7002,
+        discord_name="passcat",
+        status="approved",
+    )
+
+    bridge = MagicMock(enabled=True)
+    bridge.send_password_result = AsyncMock(return_value={"ok": True})
+    bridge.set_profile = AsyncMock(return_value={"ok": True})
+    cog = McBridgeCog(MagicMock(), bridge=bridge, db_path=db_path)
+
+    # 1. Проверка до установки пароля → no_password
+    await cog.handle_event({
+        "type": "auth.verify_password",
+        "payload": {"request_id": "r1", "mc_uuid": "uuid-pw-1", "password": "secret", "ip": "1.2.3.4"},
+    })
+    bridge.send_password_result.assert_awaited_with(
+        "r1", "uuid-pw-1", ok=False, error="no_password", trusted_ip_until=0
+    )
+
+    # 2. Установка пароля → scrypt-хэш в БД + ok=True + set_profile
+    await cog.handle_event({
+        "type": "auth.set_password",
+        "payload": {"request_id": "r2", "mc_uuid": "uuid-pw-1", "password": "my-strong-password"},
+    })
+    link = await get_link_by_uuid(db_path, "uuid-pw-1")
+    assert link["password_hash"].startswith("scrypt$16384$8$1$")
+    assert "my-strong-password" not in link["password_hash"]
+    bridge.send_password_result.assert_awaited_with(
+        "r2", "uuid-pw-1", ok=True, error=None, trusted_ip_until=0
+    )
+    bridge.set_profile.assert_awaited_with(
+        "uuid-pw-1", is_premium=False, has_password=True, trusted_ip=None, trusted_ip_until=0
+    )
+
+    # 3. Неверный пароль → invalid_password
+    await cog.handle_event({
+        "type": "auth.verify_password",
+        "payload": {"request_id": "r3", "mc_uuid": "uuid-pw-1", "password": "wrong", "ip": "1.2.3.4"},
+    })
+    bridge.send_password_result.assert_awaited_with(
+        "r3", "uuid-pw-1", ok=False, error="invalid_password", trusted_ip_until=0
+    )
+
+    # 4. Верный пароль → ok=True + trusted_ip (+14д)
+    await cog.handle_event({
+        "type": "auth.verify_password",
+        "payload": {
+            "request_id": "r4",
+            "mc_uuid": "uuid-pw-1",
+            "password": "my-strong-password",
+            "ip": "1.2.3.4",
+        },
+    })
+    pw_call = bridge.send_password_result.await_args
+    assert pw_call.args == ("r4", "uuid-pw-1")
+    assert pw_call.kwargs["ok"] is True
+    assert pw_call.kwargs["error"] is None
+    assert pw_call.kwargs["trusted_ip_until"] > int(time.time()) + 13 * 86400
+
+    # 5. set_premium → обновляет БД и шлёт set_profile
+    await cog.handle_event({
+        "type": "auth.set_premium",
+        "payload": {"mc_uuid": "uuid-pw-1", "mc_nick": "PassCat", "is_premium": True},
+    })
+    bridge.set_profile.assert_awaited_with(
+        "uuid-pw-1",
+        is_premium=True,
+        has_password=True,
+        trusted_ip="1.2.3.4",
+        trusted_ip_until=pw_call.kwargs["trusted_ip_until"],
+    )
+
+    # 6. sync_state отдаёт auth_profiles
+    uuids, links, profiles = await get_approved_sync_state(db_path)
+    assert uuids == ["uuid-pw-1"]
+    assert links == {"uuid-pw-1": "7002"}
+    assert profiles["uuid-pw-1"] == {
+        "mc_nick": "PassCat",
+        "is_premium": True,
+        "has_password": True,
+        "trusted_ip": "1.2.3.4",
+        "trusted_ip_until": pw_call.kwargs["trusted_ip_until"],
+    }
+
+
+async def test_bridge_client_new_auth_endpoints_hmac():
+    secret = "auth-secret"
+    seen: list[tuple[str, dict]] = []
+
+    async def make_handler(name: str):
+        async def handler(request: web.Request):
+            body = await request.read()
+            if not verify_signature(
+                secret,
+                request.headers.get(HEADER_TIMESTAMP),
+                request.headers.get(HEADER_SIGNATURE),
+                request.method,
+                request.path_qs,
+                body,
+            ):
+                return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+            seen.append((name, json.loads(body)))
+            return web.json_response({"ok": True})
+        return handler
+
+    app = web.Application()
+    for name, path in (
+        ("sync", "/api/v1/auth/sync-state"),
+        ("confirm", "/api/v1/auth/confirm-login"),
+        ("deny", "/api/v1/auth/deny-login"),
+        ("profile", "/api/v1/auth/set-profile"),
+        ("pw_result", "/api/v1/auth/password-result"),
+    ):
+        app.router.add_post(path, await make_handler(name))
+
+    async with TestClient(TestServer(app)) as test_client:
+        client = BridgeClient(
+            str(test_client.make_url("")).rstrip("/"),
+            secret,
+            session=test_client.session,
+        )
+        await client.sync_state(
+            ["u1"],
+            {"u1": "123"},
+            {"u1": {"mc_nick": "Cat", "is_premium": True, "has_password": True, "trusted_ip": "1.1.1.1", "trusted_ip_until": 999}},
+        )
+        await client.confirm_login("u1", "ch1", "1.1.1.1", 999)
+        await client.deny_login("u1", "ch2", "nope")
+        await client.set_profile("u1", is_premium=True, has_password=False, trusted_ip="1.1.1.1", trusted_ip_until=999)
+        await client.send_password_result("req1", "u1", ok=True, error=None, trusted_ip_until=999)
+
+    assert [name for name, _ in seen] == ["sync", "confirm", "deny", "profile", "pw_result"]
+    assert seen[0][1]["auth_profiles"]["u1"]["is_premium"] is True
+    assert seen[1][1] == {"mc_uuid": "u1", "challenge_id": "ch1", "ip": "1.1.1.1", "trusted_ip_until": 999}
+    assert seen[2][1] == {"mc_uuid": "u1", "challenge_id": "ch2", "reason": "nope"}
+    assert seen[3][1]["has_password"] is False
+    assert seen[4][1] == {"request_id": "req1", "mc_uuid": "u1", "ok": True, "error": None, "trusted_ip_until": 999}
+
+
+async def test_onboarding_handler_factory_and_ai_stub_fallback(tmp_path):
+    from bot.onboarding import (
+        AiOnboardingStub,
+        LinkOnlyOnboarding,
+        OnboardingContext,
+        ZbtApplicationOnboarding,
+        get_onboarding_handler,
+    )
+
+    assert isinstance(get_onboarding_handler("link_only"), LinkOnlyOnboarding)
+    assert isinstance(get_onboarding_handler("zbt_application"), ZbtApplicationOnboarding)
+    assert isinstance(get_onboarding_handler("ai_onboarding"), AiOnboardingStub)
+    assert isinstance(get_onboarding_handler("unknown_mode"), ZbtApplicationOnboarding)
+
+    # ai_onboarding безопасно фоллбечится на zbt_application и сохраняет trusted_ip
+    db_path = tmp_path / "db.sqlite"
+    await dbInit(db_path)
+    cog = McBridgeCog(MagicMock(), bridge=MagicMock(enabled=True), db_path=db_path, onboarding_mode="ai_onboarding")
+    msg = _make_dm_message(8001, "1111", name="ai_cat")
+    handler = get_onboarding_handler("ai_onboarding")
+    await handler.handle_claimed(
+        OnboardingContext(
+            cog=cog,
+            message=msg,
+            mc_uuid="uuid-ai-1",
+            mc_nick="AiCat",
+            discord_id=8001,
+            discord_name="ai_cat",
+            groups=["default"],
+            ip="192.0.2.5",
+            trusted_ip_until=1900000000,
+        )
+    )
+    link = await get_link_by_uuid(db_path, "uuid-ai-1")
+    assert link is not None
+    assert link["status"] == "pending"
+    assert link["trusted_ip"] == "192.0.2.5"
+    assert link["trusted_ip_until"] == 1900000000
+    msg.channel.send.assert_awaited_once()

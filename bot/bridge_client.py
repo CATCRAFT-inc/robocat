@@ -109,7 +109,13 @@ def _http_to_ws_url(base_url: str, path: str = WS_EVENTS_PATH) -> str:
 
 
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
-StateProvider = Callable[[], Awaitable[tuple[list[str], dict[str, str]]]]
+StateProvider = Callable[
+    [],
+    Awaitable[
+        tuple[list[str], dict[str, str]]
+        | tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]
+    ],
+]
 
 
 class BridgeClient:
@@ -278,12 +284,95 @@ class BridgeClient:
         self,
         approved_uuids: list[str],
         links: dict[str, str],
+        auth_profiles: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         normalized_links = {str(k): str(v) for k, v in links.items()}
+        payload: dict[str, Any] = {
+            "approved_uuids": list(approved_uuids),
+            "links": normalized_links,
+        }
+        if auth_profiles is not None:
+            payload["auth_profiles"] = auth_profiles
         return await self._request(
             "POST",
             "/api/v1/auth/sync-state",
-            {"approved_uuids": list(approved_uuids), "links": normalized_links},
+            payload,
+        )
+
+    async def confirm_login(
+        self,
+        mc_uuid: str,
+        challenge_id: str,
+        ip: str,
+        trusted_ip_until: int,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/api/v1/auth/confirm-login",
+            {
+                "mc_uuid": mc_uuid,
+                "challenge_id": challenge_id,
+                "ip": ip,
+                "trusted_ip_until": int(trusted_ip_until),
+            },
+        )
+
+    async def deny_login(
+        self,
+        mc_uuid: str,
+        challenge_id: str,
+        reason: str = "Вход отклонён владельцем аккаунта в Discord",
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/api/v1/auth/deny-login",
+            {
+                "mc_uuid": mc_uuid,
+                "challenge_id": challenge_id,
+                "reason": reason,
+            },
+        )
+
+    async def set_profile(
+        self,
+        mc_uuid: str,
+        *,
+        is_premium: bool,
+        has_password: bool,
+        trusted_ip: str | None = None,
+        trusted_ip_until: int = 0,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/api/v1/auth/set-profile",
+            {
+                "mc_uuid": mc_uuid,
+                "is_premium": bool(is_premium),
+                "has_password": bool(has_password),
+                "trusted_ip": trusted_ip,
+                "trusted_ip_until": int(trusted_ip_until or 0),
+            },
+        )
+
+    async def send_password_result(
+        self,
+        request_id: str,
+        mc_uuid: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+        trusted_ip_until: int = 0,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "POST",
+            "/api/v1/auth/password-result",
+            {
+                "request_id": request_id,
+                "mc_uuid": mc_uuid,
+                "ok": bool(ok),
+                "error": error,
+                "trusted_ip_until": int(trusted_ip_until or 0),
+            },
         )
 
     async def notify_player(
@@ -349,8 +438,13 @@ class BridgeClient:
         if self.state_provider is None:
             return
         try:
-            approved_uuids, links = await self.state_provider()
-            await self.sync_state(approved_uuids, links)
+            state = await self.state_provider()
+            if len(state) == 3:
+                approved_uuids, links, auth_profiles = state
+                await self.sync_state(approved_uuids, links, auth_profiles)
+            else:
+                approved_uuids, links = state
+                await self.sync_state(approved_uuids, links)
             logger.info("MC bridge: sync-state выполнен (%d одобренных)", len(approved_uuids))
         except Exception:
             logger.warning("MC bridge: не удалось выполнить sync-state при подключении", exc_info=True)

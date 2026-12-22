@@ -23,8 +23,10 @@ import aiosqlite
 import disnake
 from disnake.ext import commands
 
+from bot.auth_passwords import hash_password, verify_password
 from bot.bridge_client import BridgeClient, BridgeError
 from bot.discord_config import Channels, Guilds, McBridge, Roles
+from bot.onboarding import OnboardingContext, get_onboarding_handler
 from bot.utils import DEFAULT_COLOUR
 from data.db_init import DB_PATH, dbInit
 
@@ -37,6 +39,11 @@ _BTN_OPEN_PREFIX = "MC_ZBT_OPEN:"
 _BTN_APPROVE_PREFIX = "MC_ZBT_APPROVE:"
 _BTN_REJECT_PREFIX = "MC_ZBT_REJECT:"
 _MODAL_SUBMIT_PREFIX = "MC_ZBT_SUBMIT:"
+
+_BTN_AUTH_CONFIRM_PREFIX = "mc_auth_confirm:"
+_BTN_AUTH_DENY_PREFIX = "mc_auth_deny:"
+_CHALLENGE_TTL_SECONDS = 120
+_DEFAULT_TRUSTED_IP_DAYS = 14
 
 _NICKNAME_MAX_LEN = 32
 _INVITE_URL = "https://discord.gg/catcraftmc"
@@ -82,9 +89,19 @@ def _format_nickname(fmt: str, mc_nick: str, discord_name: str) -> str:
     return rendered[:_NICKNAME_MAX_LEN]
 
 
+def trusted_ip_ttl_seconds() -> int:
+    """Срок доверенной IP-сессии в секундах (по умолчанию 14 дней = 1209600с)."""
+    raw = os.getenv("MC_TRUSTED_IP_DAYS", str(_DEFAULT_TRUSTED_IP_DAYS)).strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        days = _DEFAULT_TRUSTED_IP_DAYS
+    return max(1, days) * 86400
+
+
 def _onboarding_mode() -> str:
     mode = os.getenv("MC_ONBOARDING_MODE", "zbt_application").strip().lower()
-    return mode if mode in ("link_only", "zbt_application") else "zbt_application"
+    return mode if mode in ("link_only", "zbt_application", "ai_onboarding") else "zbt_application"
 
 
 def _staff_role_ids() -> frozenset[int]:
@@ -151,38 +168,142 @@ async def upsert_link(
     discord_name: str | None,
     status: str = "approved",
     approved_by: int | None = None,
+    trusted_ip: str | None = None,
+    trusted_ip_until: int | None = None,
 ) -> None:
     now = int(time.time())
+    ip_val = trusted_ip if trusted_ip else None
+    until_val = int(trusted_ip_until) if (ip_val and trusted_ip_until is not None) else 0
     async with aiosqlite.connect(db_path) as db:
         await db.execute(
             """
             INSERT INTO mc_links (
                 mc_uuid, mc_nick, discord_id, discord_name,
-                status, approved_by, linked_at, updated_at
+                status, approved_by, linked_at, updated_at,
+                trusted_ip, trusted_ip_until
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mc_uuid) DO UPDATE SET
                 mc_nick = excluded.mc_nick,
                 discord_id = excluded.discord_id,
                 discord_name = excluded.discord_name,
                 status = excluded.status,
                 approved_by = excluded.approved_by,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                trusted_ip = CASE
+                    WHEN excluded.trusted_ip IS NOT NULL THEN excluded.trusted_ip
+                    ELSE mc_links.trusted_ip
+                END,
+                trusted_ip_until = CASE
+                    WHEN excluded.trusted_ip IS NOT NULL THEN excluded.trusted_ip_until
+                    ELSE mc_links.trusted_ip_until
+                END
             """,
-            (mc_uuid, mc_nick, int(discord_id), discord_name, status, approved_by, now, now),
+            (
+                mc_uuid,
+                mc_nick,
+                int(discord_id),
+                discord_name,
+                status,
+                approved_by,
+                now,
+                now,
+                ip_val,
+                until_val,
+            ),
+        )
+        await db.commit()
+
+
+async def update_link_trusted_ip(
+    db_path: Path,
+    mc_uuid: str,
+    ip: str | None,
+    trusted_ip_until: int,
+) -> None:
+    now = int(time.time())
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            UPDATE mc_links
+            SET trusted_ip = ?, trusted_ip_until = ?, updated_at = ?
+            WHERE mc_uuid = ?
+            """,
+            (ip, int(trusted_ip_until), now, mc_uuid),
+        )
+        await db.commit()
+
+
+async def update_link_password(
+    db_path: Path,
+    mc_uuid: str,
+    password_hash: str,
+) -> None:
+    now = int(time.time())
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            UPDATE mc_links
+            SET password_hash = ?, updated_at = ?
+            WHERE mc_uuid = ?
+            """,
+            (password_hash, now, mc_uuid),
+        )
+        await db.commit()
+
+
+async def update_link_premium(
+    db_path: Path,
+    mc_uuid: str,
+    is_premium: bool,
+) -> None:
+    now = int(time.time())
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            UPDATE mc_links
+            SET is_premium = ?, updated_at = ?
+            WHERE mc_uuid = ?
+            """,
+            (1 if is_premium else 0, now, mc_uuid),
         )
         await db.commit()
 
 
 async def get_approved_state(db_path: Path) -> tuple[list[str], dict[str, str]]:
+    approved_uuids, links, _ = await get_approved_sync_state(db_path)
+    return approved_uuids, links
+
+
+async def get_approved_sync_state(
+    db_path: Path,
+) -> tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]:
     async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
         cur = await db.execute(
-            "SELECT mc_uuid, discord_id FROM mc_links WHERE status = 'approved'"
+            """
+            SELECT mc_uuid, mc_nick, discord_id, is_premium, password_hash,
+                   trusted_ip, trusted_ip_until
+            FROM mc_links
+            WHERE status = 'approved'
+            """
         )
         rows = await cur.fetchall()
-    approved_uuids = [row[0] for row in rows]
-    links = {row[0]: str(row[1]) for row in rows}
-    return approved_uuids, links
+    approved_uuids: list[str] = []
+    links: dict[str, str] = {}
+    auth_profiles: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        uid = row["mc_uuid"]
+        approved_uuids.append(uid)
+        links[uid] = str(row["discord_id"])
+        auth_profiles[uid] = {
+            "mc_nick": row["mc_nick"],
+            "is_premium": bool(row["is_premium"]),
+            "has_password": bool(row["password_hash"]),
+            "trusted_ip": row["trusted_ip"],
+            "trusted_ip_until": int(row["trusted_ip_until"] or 0),
+        }
+    return approved_uuids, links, auth_profiles
 
 
 async def create_zbt_application(
@@ -285,13 +406,27 @@ class McBridgeCog(commands.Cog):
             self.bridge.state_provider = self._load_approved_state
         self._webhook_session: aiohttp.ClientSession | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._active_challenges: dict[str, dict[str, Any]] = {}
 
     @property
     def onboarding_mode(self) -> str:
         return self._explicit_mode if self._explicit_mode is not None else _onboarding_mode()
 
-    async def _load_approved_state(self) -> tuple[list[str], dict[str, str]]:
-        return await get_approved_state(self.db_path)
+    async def _load_approved_state(
+        self,
+    ) -> tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]:
+        return await get_approved_sync_state(self.db_path)
+
+    async def save_link(self, **kwargs) -> None:
+        await upsert_link(self.db_path, **kwargs)
+
+    @staticmethod
+    def default_embed_color() -> disnake.Colour:
+        return _parse_color(DEFAULT_COLOUR)
+
+    @staticmethod
+    def open_zbt_custom_id(mc_uuid: str) -> str:
+        return f"{_BTN_OPEN_PREFIX}{mc_uuid}"
 
     async def cog_load(self) -> None:
         await dbInit(self.db_path)
@@ -540,76 +675,22 @@ class McBridgeCog(commands.Cog):
                 )
                 await db.commit()
 
-        if mode == "link_only":
-            await upsert_link(
-                self.db_path,
+        claimed_ip = str(claimed.get("ip")).strip() if claimed.get("ip") else None
+        trusted_until = int(time.time()) + trusted_ip_ttl_seconds() if claimed_ip else 0
+        handler = get_onboarding_handler(mode)
+        await handler.handle_claimed(
+            OnboardingContext(
+                cog=self,
+                message=message,
                 mc_uuid=mc_uuid,
                 mc_nick=mc_nick,
                 discord_id=message.author.id,
                 discord_name=discord_name,
-                status="approved",
-                approved_by=None,
+                groups=list(groups),
+                ip=claimed_ip,
+                trusted_ip_until=trusted_until,
             )
-            try:
-                await self.bridge.approve(
-                    mc_uuid,
-                    mc_nick,
-                    message.author.id,
-                    discord_name,
-                    "Готово! Барьер снят, добро пожаловать на Кошкокрафт!",
-                )
-            except (BridgeError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-                logger.error("MC bridge: approve упал после записи mc_links: %s", exc)
-                await upsert_link(
-                    self.db_path,
-                    mc_uuid=mc_uuid,
-                    mc_nick=mc_nick,
-                    discord_id=message.author.id,
-                    discord_name=discord_name,
-                    status="pending",
-                    approved_by=None,
-                )
-                await message.channel.send(
-                    "Связь записал, но сервер не ответил при снятии барьера. "
-                    "Попробуй через минутку или напиши в поддержку."
-                )
-                return
-
-            await self._sync_member_roles_and_nick(
-                discord_id=message.author.id,
-                mc_nick=mc_nick,
-                groups=groups,
-            )
-            await message.channel.send(
-                "Готово! Барьер снят, добро пожаловать на Кошкокрафт!"
-            )
-            return
-
-        # Режим zbt_application
-        await upsert_link(
-            self.db_path,
-            mc_uuid=mc_uuid,
-            mc_nick=mc_nick,
-            discord_id=message.author.id,
-            discord_name=discord_name,
-            status="pending",
-            approved_by=None,
         )
-        embed = disnake.Embed(
-            title="Код подтверждён!",
-            description=(
-                f"Ник: **`{mc_nick}`**\n\n"
-                "Нажми кнопку ниже, чтобы заполнить короткую заявку на ЗБТ."
-            ),
-            color=_parse_color(DEFAULT_COLOUR),
-        )
-        embed.set_thumbnail(url=_head_avatar_url(mc_uuid))
-        button = disnake.ui.Button(
-            label="Заполнить заявку на ЗБТ",
-            style=disnake.ButtonStyle.primary,
-            custom_id=f"{_BTN_OPEN_PREFIX}{mc_uuid}",
-        )
-        await message.channel.send(embed=embed, components=[disnake.ui.ActionRow(button)])
 
     # ───────────────────────── ZBT Buttons & Modal ─────────────────────────
 
@@ -622,6 +703,14 @@ class McBridgeCog(commands.Cog):
             await self._handle_decide_zbt(inter, custom_id[len(_BTN_APPROVE_PREFIX):], approve=True)
         elif custom_id.startswith(_BTN_REJECT_PREFIX):
             await self._handle_decide_zbt(inter, custom_id[len(_BTN_REJECT_PREFIX):], approve=False)
+        elif custom_id.startswith(_BTN_AUTH_CONFIRM_PREFIX):
+            await self._handle_auth_decision(
+                inter, custom_id[len(_BTN_AUTH_CONFIRM_PREFIX):], confirm=True
+            )
+        elif custom_id.startswith(_BTN_AUTH_DENY_PREFIX):
+            await self._handle_auth_decision(
+                inter, custom_id[len(_BTN_AUTH_DENY_PREFIX):], confirm=False
+            )
 
     async def _handle_open_zbt_modal(
         self, inter: disnake.MessageInteraction, mc_uuid: str
@@ -779,6 +868,12 @@ class McBridgeCog(commands.Cog):
         discord_id = int(app["discord_id"])
         existing_link = await get_link_by_uuid(self.db_path, mc_uuid)
         discord_name = (existing_link or {}).get("discord_name") or str(discord_id)
+        known_ip = (existing_link or {}).get("trusted_ip")
+        trusted_until = (
+            int(time.time()) + trusted_ip_ttl_seconds()
+            if (approve and known_ip)
+            else None
+        )
 
         await upsert_link(
             self.db_path,
@@ -788,6 +883,8 @@ class McBridgeCog(commands.Cog):
             discord_name=discord_name,
             status=target_status,
             approved_by=inter.author.id,
+            trusted_ip=known_ip if (approve and known_ip) else None,
+            trusted_ip_until=trusted_until,
         )
 
         if approve:
@@ -801,6 +898,17 @@ class McBridgeCog(commands.Cog):
                 )
             except (BridgeError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                 logger.warning("MC bridge: bridge.approve не удался для %s: %s", mc_uuid, exc)
+            if known_ip and trusted_until and self.bridge and self.bridge.enabled:
+                try:
+                    await self.bridge.set_profile(
+                        mc_uuid,
+                        is_premium=bool((existing_link or {}).get("is_premium")),
+                        has_password=bool((existing_link or {}).get("password_hash")),
+                        trusted_ip=known_ip,
+                        trusted_ip_until=trusted_until,
+                    )
+                except (BridgeError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                    logger.debug("MC bridge: set_profile при аппруве не удался: %s", exc)
 
             await self._sync_member_roles_and_nick(
                 discord_id=discord_id,
@@ -855,6 +963,80 @@ class McBridgeCog(commands.Cog):
             f"Заявка #{app_id}: **{btn_label}** ({decision_label}).", ephemeral=True
         )
 
+    # ───────────────────────── Auth Challenge Buttons ─────────────────────────
+
+    def _prune_expired_challenges(self, now: int | None = None) -> None:
+        current = int(time.time()) if now is None else now
+        expired = [cid for cid, ch in self._active_challenges.items() if ch["expires_at"] < current]
+        for cid in expired:
+            self._active_challenges.pop(cid, None)
+
+    async def _handle_auth_decision(
+        self,
+        inter: disnake.MessageInteraction,
+        challenge_id: str,
+        *,
+        confirm: bool,
+    ) -> None:
+        now = int(time.time())
+        self._prune_expired_challenges(now)
+        challenge = self._active_challenges.get(challenge_id)
+        if challenge is None:
+            await inter.response.send_message(
+                "Запрос на вход истёк или уже обработан.", ephemeral=True
+            )
+            return
+        if int(inter.author.id) != int(challenge["discord_id"]):
+            await inter.response.send_message(
+                "Эта кнопка доступна только владельцу аккаунта!", ephemeral=True
+            )
+            return
+
+        self._active_challenges.pop(challenge_id, None)
+        mc_uuid = challenge["mc_uuid"]
+        ip = challenge["ip"]
+
+        if confirm:
+            trusted_until = now + trusted_ip_ttl_seconds()
+            await update_link_trusted_ip(self.db_path, mc_uuid, ip, trusted_until)
+            try:
+                await self.bridge.confirm_login(mc_uuid, challenge_id, ip, trusted_until)
+            except (BridgeError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning("MC bridge: confirm_login не удался для %s: %s", mc_uuid, exc)
+            result_title = "✅ Вход подтверждён!"
+            result_color = "#55ff55"
+            btn_label = "Подтверждено"
+            btn_style = disnake.ButtonStyle.success
+        else:
+            try:
+                await self.bridge.deny_login(
+                    mc_uuid,
+                    challenge_id,
+                    "Вход отклонён владельцем аккаунта в Discord",
+                )
+            except (BridgeError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning("MC bridge: deny_login не удался для %s: %s", mc_uuid, exc)
+            result_title = "🚫 Вход отклонён, игрок кикнут!"
+            result_color = "#ff5555"
+            btn_label = "Отклонено"
+            btn_style = disnake.ButtonStyle.danger
+
+        msg = getattr(inter, "message", None)
+        if msg is not None and getattr(msg, "embeds", None):
+            updated_embed = msg.embeds[0].copy()
+            updated_embed.title = result_title
+            updated_embed.color = _parse_color(result_color)
+            try:
+                await inter.response.edit_message(
+                    embed=updated_embed,
+                    components=[_disabled_decision_row(btn_label, btn_style)],
+                )
+                return
+            except (disnake.HTTPException, disnake.InteractionResponded):
+                logger.debug("MC bridge: не удалось обновить карточку входа %s", challenge_id)
+
+        await inter.response.send_message(result_title, ephemeral=True)
+
     # ───────────────────────── Incoming WS events ─────────────────────────
 
     async def handle_event(self, event: dict[str, Any]) -> None:
@@ -873,10 +1055,155 @@ class McBridgeCog(commands.Cog):
             await self._on_dm_event(payload)
         elif ev_type == "role_sync":
             await self._on_role_sync_event(payload)
+        elif ev_type == "auth.login_challenge":
+            await self._on_auth_login_challenge(payload)
+        elif ev_type == "auth.verify_password":
+            await self._on_auth_verify_password(payload)
+        elif ev_type == "auth.set_password":
+            await self._on_auth_set_password(payload)
+        elif ev_type == "auth.set_premium":
+            await self._on_auth_set_premium(payload)
         elif ev_type == "auth.code_issued":
             logger.debug("MC bridge: выдан код для %s", payload.get("mc_nick"))
         else:
             logger.debug("MC bridge: неизвестный тип события %r", ev_type)
+
+    async def _on_auth_login_challenge(self, payload: dict[str, Any]) -> None:
+        challenge_id = str(payload.get("challenge_id") or "").strip()
+        mc_uuid = str(payload.get("mc_uuid") or "").strip()
+        ip = str(payload.get("ip") or "").strip()
+        if not challenge_id or not mc_uuid:
+            return
+        link = await get_link_by_uuid(self.db_path, mc_uuid)
+        if not link:
+            logger.debug("MC bridge: login_challenge пропущен — игрок не привязан (%s)", mc_uuid)
+            return
+
+        now = int(time.time())
+        self._prune_expired_challenges(now)
+        mc_nick = str(payload.get("mc_nick") or link["mc_nick"])
+        discord_id = int(link["discord_id"])
+
+        self._active_challenges[challenge_id] = {
+            "challenge_id": challenge_id,
+            "mc_uuid": mc_uuid,
+            "mc_nick": mc_nick,
+            "ip": ip,
+            "discord_id": discord_id,
+            "expires_at": now + _CHALLENGE_TTL_SECONDS,
+        }
+
+        embed = disnake.Embed(
+            title="🔐 Вход на Кошкокрафт",
+            description="Кто-то пытается войти на сервер под твоим аккаунтом. Подтверди, что это ты!",
+            color=_parse_color("#ffaa00"),
+        )
+        embed.set_thumbnail(url=_head_avatar_url(mc_uuid))
+        embed.add_field(name="Ник", value=f"`{mc_nick}`", inline=True)
+        embed.add_field(name="IP", value=f"`{ip or 'неизвестно'}`", inline=True)
+        embed.add_field(name="Время", value=f"<t:{now}:F>", inline=False)
+        embed.set_footer(text=f"Запрос действует {_CHALLENGE_TTL_SECONDS} сек.")
+
+        row = disnake.ui.ActionRow(
+            disnake.ui.Button(
+                label="✅ Это я",
+                style=disnake.ButtonStyle.success,
+                custom_id=f"{_BTN_AUTH_CONFIRM_PREFIX}{challenge_id}",
+            ),
+            disnake.ui.Button(
+                label="🚫 Это не я — кик",
+                style=disnake.ButtonStyle.danger,
+                custom_id=f"{_BTN_AUTH_DENY_PREFIX}{challenge_id}",
+            ),
+        )
+        await self._send_dm_safe(discord_id, embed=embed, components=[row])
+
+    async def _on_auth_verify_password(self, payload: dict[str, Any]) -> None:
+        request_id = str(payload.get("request_id") or "").strip()
+        mc_uuid = str(payload.get("mc_uuid") or "").strip()
+        password = payload.get("password")
+        ip = str(payload.get("ip") or "").strip() or None
+        if not request_id or not mc_uuid:
+            return
+
+        link = await get_link_by_uuid(self.db_path, mc_uuid)
+        stored_hash = (link or {}).get("password_hash")
+        if not link or not stored_hash:
+            await self.bridge.send_password_result(
+                request_id, mc_uuid, ok=False, error="no_password", trusted_ip_until=0
+            )
+            return
+
+        matched = await asyncio.to_thread(verify_password, str(password or ""), stored_hash)
+        if matched:
+            trusted_until = int(time.time()) + trusted_ip_ttl_seconds()
+            await update_link_trusted_ip(self.db_path, mc_uuid, ip, trusted_until)
+            await self.bridge.send_password_result(
+                request_id,
+                mc_uuid,
+                ok=True,
+                error=None,
+                trusted_ip_until=trusted_until,
+            )
+        else:
+            await self.bridge.send_password_result(
+                request_id,
+                mc_uuid,
+                ok=False,
+                error="invalid_password",
+                trusted_ip_until=0,
+            )
+
+    async def _on_auth_set_password(self, payload: dict[str, Any]) -> None:
+        request_id = str(payload.get("request_id") or "").strip()
+        mc_uuid = str(payload.get("mc_uuid") or "").strip()
+        password = payload.get("password")
+        if not request_id or not mc_uuid:
+            return
+
+        link = await get_link_by_uuid(self.db_path, mc_uuid)
+        if not link:
+            await self.bridge.send_password_result(
+                request_id, mc_uuid, ok=False, error="not_linked", trusted_ip_until=0
+            )
+            return
+
+        if not isinstance(password, str) or not password:
+            await self.bridge.send_password_result(
+                request_id, mc_uuid, ok=False, error="invalid_password", trusted_ip_until=0
+            )
+            return
+
+        pw_hash = await asyncio.to_thread(hash_password, password)
+        await update_link_password(self.db_path, mc_uuid, pw_hash)
+        trusted_until = int(link.get("trusted_ip_until") or 0)
+        await self.bridge.send_password_result(
+            request_id, mc_uuid, ok=True, error=None, trusted_ip_until=trusted_until
+        )
+        await self.bridge.set_profile(
+            mc_uuid,
+            is_premium=bool(link.get("is_premium")),
+            has_password=True,
+            trusted_ip=link.get("trusted_ip"),
+            trusted_ip_until=trusted_until,
+        )
+
+    async def _on_auth_set_premium(self, payload: dict[str, Any]) -> None:
+        mc_uuid = str(payload.get("mc_uuid") or "").strip()
+        if not mc_uuid:
+            return
+        link = await get_link_by_uuid(self.db_path, mc_uuid)
+        if not link:
+            return
+        is_premium = bool(payload.get("is_premium"))
+        await update_link_premium(self.db_path, mc_uuid, is_premium)
+        await self.bridge.set_profile(
+            mc_uuid,
+            is_premium=is_premium,
+            has_password=bool(link.get("password_hash")),
+            trusted_ip=link.get("trusted_ip"),
+            trusted_ip_until=int(link.get("trusted_ip_until") or 0),
+        )
 
     async def _on_chat_event(self, payload: dict[str, Any]) -> None:
         mc_uuid = str(payload.get("mc_uuid") or "")

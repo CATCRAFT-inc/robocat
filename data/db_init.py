@@ -71,20 +71,35 @@ async def dbInit(db_path: Path = DB_PATH):
             CREATE INDEX IF NOT EXISTS idx_scheduled_news_due
             ON scheduled_news (publish_at, claimed_at)
         """)
-        # Привязки Minecraft ↔ Discord для моста CatCraftCore (Stage 5).
+        # Привязки Minecraft ↔ Discord для моста CatCraftCore (Stage 5 / 5.5).
         # Источник правды — robocat SQLite; verified-cache.json в Java лишь офлайн-кэш.
         await db.execute("""
             CREATE TABLE IF NOT EXISTS mc_links (
-                mc_uuid      TEXT PRIMARY KEY,
-                mc_nick      TEXT NOT NULL,
-                discord_id   INTEGER UNIQUE NOT NULL,
-                discord_name TEXT,
-                status       TEXT NOT NULL DEFAULT 'approved',
-                approved_by  INTEGER,
-                linked_at    INTEGER NOT NULL,
-                updated_at   INTEGER NOT NULL
+                mc_uuid          TEXT PRIMARY KEY,
+                mc_nick          TEXT NOT NULL,
+                discord_id       INTEGER UNIQUE NOT NULL,
+                discord_name     TEXT,
+                status           TEXT NOT NULL DEFAULT 'approved',
+                approved_by      INTEGER,
+                linked_at        INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL,
+                is_premium       INTEGER NOT NULL DEFAULT 0,
+                password_hash    TEXT,
+                trusted_ip       TEXT,
+                trusted_ip_until INTEGER NOT NULL DEFAULT 0
             )
         """)
+        # Идемпотентная миграция существующих баз mc_links (Stage 5 → Stage 5.5).
+        cur = await db.execute("PRAGMA table_info(mc_links)")
+        existing_mc_cols = {row[1] for row in await cur.fetchall()}
+        for col_name, col_def in (
+            ("is_premium", "INTEGER NOT NULL DEFAULT 0"),
+            ("password_hash", "TEXT"),
+            ("trusted_ip", "TEXT"),
+            ("trusted_ip_until", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in existing_mc_cols:
+                await db.execute(f"ALTER TABLE mc_links ADD COLUMN {col_name} {col_def}")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS zbt_applications (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
