@@ -68,6 +68,7 @@ def load_extension():
         "handlers.news_editor",   # /news — редактор новостей
         "handlers.vk_repost",     # ручной гейт перепоста новостей в ВК
         "handlers.like_button",   # /like-button — «На X лайков нажимаю кнопку»
+        "handlers.kotovasia",     # Котовасия — игра с котами (Components v2 + синк с TG)
 
         ### AI
         "ai.handler",
