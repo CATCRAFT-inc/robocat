@@ -2,10 +2,12 @@ import re
 
 import asyncio
 import logging
+import math
 import random
 import sys
 import time
 
+import aiohttp
 import disnake
 from disnake.ext import commands, tasks
 from disnake import DMChannel
@@ -112,13 +114,148 @@ def _is_home_member(user) -> bool:
 # Гильдию не опознали. Отдельное значение, а не None: None означает «личка».
 _UNKNOWN_GUILD = -1
 
+# Прогрев HTTP keep-alive пула Discord (инцидент vps-main: ~50% новых TCP/TLS
+# соединений к discord.com ловят ретрансмит 3.15–6.4с и роняют интеракции по
+# 3с-дедлайну 10062, тогда как тёплый keep-alive сокет отвечает за 11–12мс).
+DISCORD_KEEPALIVE_TIMEOUT = 75.0
+DISCORD_DNS_CACHE_TTL = 300
+DISCORD_KEEPALIVE_URL = "https://discord.com/api/v10/gateway"
+DISCORD_KEEPALIVE_REQUEST_TIMEOUT = 5.0
+DISCORD_KEEPALIVE_DEFAULT_INTERVAL = 12.0
+DISCORD_KEEPALIVE_WARN_AFTER = 3
+
+
+def _get_discord_keepalive_interval() -> float:
+    """Интервал прогрева в секундах из DISCORD_KEEPALIVE_SECONDS (<= 0 отключает)."""
+    raw = os.getenv("DISCORD_KEEPALIVE_SECONDS", "").strip()
+    if not raw:
+        return DISCORD_KEEPALIVE_DEFAULT_INTERVAL
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "Некорректный DISCORD_KEEPALIVE_SECONDS=%r — используем %.1fс",
+            raw,
+            DISCORD_KEEPALIVE_DEFAULT_INTERVAL,
+        )
+        return DISCORD_KEEPALIVE_DEFAULT_INTERVAL
+    if not math.isfinite(value):
+        logger.warning(
+            "Некорректный DISCORD_KEEPALIVE_SECONDS=%r — используем %.1fс",
+            raw,
+            DISCORD_KEEPALIVE_DEFAULT_INTERVAL,
+        )
+        return DISCORD_KEEPALIVE_DEFAULT_INTERVAL
+    return value if value > 0 else 0.0
+
 
 class MainGuildBot(commands.Bot):
     """Гостям — только префиксные команды из GUEST_COGS, остальное вне Кошкокрафта не существует."""
 
     def __init__(self, *args, main_guild_id: int, **kwargs):
         self.main_guild_id = main_guild_id
+        self._keepalive_task: asyncio.Task | None = None
+        self._keepalive_failures = 0
         super().__init__(*args, **kwargs)
+
+    def _ensure_http_connector(self) -> aiohttp.BaseConnector:
+        """Создаёт TCPConnector с длинным keep-alive внутри running event loop.
+
+        `disnake.http.HTTPClient.static_login()` прокидывает `self.connector` в
+        `aiohttp.ClientSession`. Создавать коннектор при импорте/`__init__` нельзя:
+        вне running loop aiohttp кидает `RuntimeError: no running event loop`.
+        """
+        connector = self.http.connector
+        if connector is None or getattr(connector, "closed", False):
+            connector = aiohttp.TCPConnector(
+                keepalive_timeout=DISCORD_KEEPALIVE_TIMEOUT,
+                ttl_dns_cache=DISCORD_DNS_CACHE_TTL,
+            )
+            self.http.connector = connector
+        return connector
+
+    async def _ping_discord_keepalive(self) -> bool:
+        """Один лёгкий GET /api/v10/gateway в пуле `bot.http`, без бот-токена."""
+        session = getattr(self.http, "_HTTPClient__session", None)
+        if session is None or session is disnake.utils.MISSING or getattr(session, "closed", False) is True:
+            return False
+        timeout = aiohttp.ClientTimeout(total=DISCORD_KEEPALIVE_REQUEST_TIMEOUT)
+        try:
+            async with session.get(DISCORD_KEEPALIVE_URL, timeout=timeout) as resp:
+                await resp.read()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._keepalive_failures += 1
+            if self._keepalive_failures >= DISCORD_KEEPALIVE_WARN_AFTER:
+                logger.warning(
+                    "Discord keep-alive пинг не удался (%d подряд): %s",
+                    self._keepalive_failures,
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "Discord keep-alive пинг не удался (%d подряд): %s",
+                    self._keepalive_failures,
+                    exc,
+                )
+            return False
+        self._keepalive_failures = 0
+        return True
+
+    async def _discord_keepalive_loop(self, interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self._ping_discord_keepalive()
+
+    def _start_keepalive_task(self) -> asyncio.Task | None:
+        interval = _get_discord_keepalive_interval()
+        if interval <= 0:
+            return None
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            return self._keepalive_task
+        self._keepalive_failures = 0
+        self._keepalive_task = asyncio.create_task(
+            self._discord_keepalive_loop(interval),
+            name="discord-keepalive",
+        )
+        return self._keepalive_task
+
+    async def _stop_keepalive_task(self) -> None:
+        task = self._keepalive_task
+        self._keepalive_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def login(self, token: str) -> None:
+        self._ensure_http_connector()
+        await super().login(token)
+
+    async def start(
+        self,
+        token: str,
+        *,
+        reconnect: bool = True,
+        ignore_session_start_limit: bool = False,
+    ) -> None:
+        await self.login(token)
+        self._start_keepalive_task()
+        try:
+            await self.connect(
+                reconnect=reconnect,
+                ignore_session_start_limit=ignore_session_start_limit,
+            )
+        finally:
+            await self._stop_keepalive_task()
+
+    async def close(self) -> None:
+        await self._stop_keepalive_task()
+        await super().close()
 
     def dispatch(self, event_name, *args, **kwargs):
         # Пустая гильдия НЕ означает личку: она пуста и пока гильдия не доехала
@@ -193,6 +330,7 @@ async def on_ready():
     global _greeted, _lag_watchdog_task
     if _lag_watchdog_task is None:
         _lag_watchdog_task = asyncio.create_task(_loop_lag_watchdog())
+    bot._start_keepalive_task()
     if _greeted:
         return
     _greeted = True
